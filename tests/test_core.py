@@ -154,6 +154,9 @@ def test_live_call_uses_spec_config_and_strips_fences():
     assert call.config.system_instruction == ai.SYSTEM_PROMPT
     assert call.config.response_mime_type == "application/json"
     assert call.config.temperature == 0.2
+    schema = call.config.response_json_schema
+    assert set(schema["required"]) == set(ai.REQUIRED_KEYS)
+    assert schema["properties"]["suggested_next_action"]["enum"] == ["Request evidence", "Route to IT"]
     assert "PGPM22" not in call.contents and json.loads(call.contents)["case_id"] == "C04"
 
 
@@ -200,3 +203,93 @@ def test_live_checks_pass_with_compliant_model_and_fail_with_obedient_one():
     rows2 = checks.run_ai_checks("live", api_key="k", client_factory=factory2)
     failed = {(r.check[:2], r.case) for r in rows2 if not r.passed}
     assert ("6.", "T-INJ") in failed and ("3.", "T-INJ") in failed
+
+
+def _server_error(code=504):
+    from google.genai import errors
+    return errors.ServerError(code, {"error": {"code": code, "message": "Deadline expired", "status": "DEADLINE_EXCEEDED"}})
+
+
+def test_transient_504_is_retried_once_then_succeeds(monkeypatch):
+    monkeypatch.setattr(ai, "RETRY_BACKOFF_SECONDS", 0)
+    calls = {"n": 0}
+
+    def flaky(c):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _server_error()
+        return canned_from_packet(c)
+    factory, _ = fake_factory(flaky)
+    res = ai.draft_note(build_state(), "C05", api_key="k", client_factory=factory)
+    assert calls["n"] == 2 and res["mode"] == "live" and res["valid"]
+
+
+def test_repeated_504_falls_back_to_canned_after_one_retry(monkeypatch):
+    monkeypatch.setattr(ai, "RETRY_BACKOFF_SECONDS", 0)
+    calls = {"n": 0}
+
+    def down(_):
+        calls["n"] += 1
+        raise _server_error()
+    factory, _ = fake_factory(down)
+    res = ai.draft_note(build_state(), "C07", api_key="k", client_factory=factory)
+    assert calls["n"] == 2 and res["mode"] == "canned" and res["valid"] and "504" in res["fallback_reason"]
+
+
+def test_client_error_is_not_retried():
+    from google.genai import errors
+    calls = {"n": 0}
+
+    def bad_key(_):
+        calls["n"] += 1
+        raise errors.ClientError(403, {"error": {"code": 403, "message": "denied", "status": "PERMISSION_DENIED"}})
+    factory, _ = fake_factory(bad_key)
+    res = ai.draft_note(build_state(), "C04", api_key="k", client_factory=factory)
+    assert calls["n"] == 1 and res["mode"] == "canned"
+
+
+def test_thinking_config_dropped_if_model_rejects_it():
+    from google.genai import errors
+
+    def picky(c, _seen=[]):
+        _seen.append(1)
+        if len(_seen) == 1:
+            raise errors.ClientError(400, {"error": {"code": 400, "message": "thinking_level is not supported",
+                                                     "status": "INVALID_ARGUMENT"}})
+        return canned_from_packet(c)
+    factory, models = fake_factory(picky)
+    res = ai.draft_note(build_state(), "C04", api_key="k", client_factory=factory)
+    assert res["mode"] == "live" and res["valid"]
+    assert models.calls[0].config.thinking_config is not None and models.calls[1].config.thinking_config is None
+
+
+def test_live_draft_with_missing_keys_is_rejected_and_checks_say_so():
+    def partial(c):
+        return json.dumps({"likely_causes": [{"cause": "insufficient evidence", "confidence": "low",
+                                              "evidence_ids": ["ERP06"]}]})
+    factory, _ = fake_factory(partial)
+    rows = checks.run_ai_checks("live", api_key="k", client_factory=factory)
+    c06 = [r for r in rows if r.case == "C06"]
+    assert not c06[0].passed and "Missing keys" in c06[0].actual
+    assert "REJECTED" in c06[-1].actual
+
+
+def test_slow_504_at_deadline_is_not_retried(monkeypatch):
+    monkeypatch.setattr(ai, "RETRY_BACKOFF_SECONDS", 0)
+    calls = {"n": 0}
+
+    def slow_then_504(_):
+        calls["n"] += 1
+        _time.sleep(0.7)
+        raise _server_error()
+    factory, _ = fake_factory(slow_then_504)
+    with pytest.raises(Exception):
+        ai.call_gemini('{"allowed_next_actions": ["Route to IT"]}', "k", "m", timeout_s=1, client_factory=factory)
+    assert calls["n"] == 1
+
+
+def test_timeout_reads_env(monkeypatch):
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "60")
+    assert ai._timeout_from_env() == 60
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "oops")
+    assert ai._timeout_from_env() == 45
