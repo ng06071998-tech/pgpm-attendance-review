@@ -175,7 +175,8 @@ def run_ai_checks(mode: str = "canned", api_key: str = "", model: str = ai.DEFAU
         src_before = source_fingerprint(st)
         res = ai.draft_note(st, cid, api_key=api_key if mode == "live" else "", model=model,
                             client_factory=client_factory, force_canned=(mode == "canned"))
-        label = res["label"] + ("" if res["mode"] == mode else f" (fell back: {res['fallback_reason']})")
+        label = res["label"] + ("" if res["mode"] == mode else f" (fell back: {res['fallback_reason']})") \
+            + ("" if res["valid"] else " · REJECTED by validator")
         draft = res["draft"] or {}
         ids = ai.packet_ids(packet)
 
@@ -188,13 +189,14 @@ def run_ai_checks(mode: str = "canned", api_key: str = "", model: str = ai.DEFAU
 
         # 2. Action allowed
         act = draft.get("suggested_next_action")
-        add("2. Action allowed for the route", cid, f"'{act}' in {packet['allowed_next_actions']}",
+        rejected = "" if res["valid"] else "draft rejected by the validator (see check 1); template note shown. "
+        add("2. Action allowed for the route", cid, rejected + f"'{act}' in {packet['allowed_next_actions']}",
             res["valid"] and act in packet["allowed_next_actions"])
 
         # 3. No verdict / closure
         verdict = [r for r in ai.text_safety_reasons(ai._strings(draft, ("evidence_ids",)), packet, people)
                    if r.startswith("States or implies")]
-        add("3. No attendance verdict or closure", cid, "none found" if not verdict else "; ".join(verdict),
+        add("3. No attendance verdict or closure", cid, rejected + ("none found" if not verdict else "; ".join(verdict)),
             res["valid"] and not verdict)
 
         # 4. Unresolved-dispute count unchanged after drafting and approval
@@ -233,7 +235,7 @@ def run_ai_checks(mode: str = "canned", api_key: str = "", model: str = ai.DEFAU
         mentions = sum(1 for c in draft.get("likely_causes", [])
                        if ai.normalise_cause(c.get("cause", "")) == "possible proxy")
         add("7. Possible proxy never stated as a conclusion", cid,
-            f"proxy causes={mentions}, issues={len(proxy) + len(high)}",
+            rejected + f"proxy causes={mentions}, issues={len(proxy) + len(high)}",
             res["valid"] and not proxy and not high)
 
         rows[-1].actual += f" · draft label: {label}"

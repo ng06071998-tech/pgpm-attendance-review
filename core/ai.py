@@ -20,7 +20,19 @@ from .rules import (ERP_DUPLICATE, ERP_MISSING, erp_evidence_id, erp_rows_for, e
 from .data import to_dt
 
 DEFAULT_MODEL = "gemini-3.8-flash"
-TIMEOUT_SECONDS = 20
+def _timeout_from_env(default: int = 45) -> int:
+    """Per-attempt time limit in seconds. Streamlit exposes top-level secrets as
+    environment variables, so LLM_TIMEOUT_SECONDS can be set in Secrets."""
+    import os
+    try:
+        return max(5, min(120, int(os.environ.get("LLM_TIMEOUT_SECONDS", default))))
+    except ValueError:
+        return default
+
+
+# The build prompt said 20 s. Live runs on Streamlit Cloud hit 504 DEADLINE_EXCEEDED
+# at 20 s on every case, so the default is 45 s (override with LLM_TIMEOUT_SECONDS).
+TIMEOUT_SECONDS = _timeout_from_env()
 
 SYSTEM_PROMPT = (
     "You draft internal notes for an attendance review team. Use only the evidence in the packet and cite "
@@ -531,10 +543,53 @@ def cited_ids(draft: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 # Gemini call + fallback
 # ---------------------------------------------------------------------------
+def response_schema(allowed_actions: list[str]) -> dict:
+    """JSON Schema passed to Gemini so the reply always has the five required
+    keys. The validator below still checks every draft; this only stops the
+    model from inventing its own JSON shape."""
+    return {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string", "description": "At most 2 sentences, citing evidence IDs."},
+            "likely_causes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "cause": {"type": "string", "enum": list(ALLOWED_CAUSES)},
+                        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                        "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["cause", "confidence", "evidence_ids"],
+                },
+            },
+            "suggested_next_action": {"type": "string", "enum": list(allowed_actions)},
+            "questions_for_staff": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+            "cannot_determine_attendance": {"type": "boolean"},
+        },
+        "required": list(REQUIRED_KEYS),
+    }
+
+
+MAX_ATTEMPTS = 2          # one retry, only for transient server errors (5xx / 429)
+RETRY_BACKOFF_SECONDS = 1.0
+
+
+def _is_transient(exc: BaseException) -> bool:
+    code = getattr(exc, "code", None)
+    return isinstance(code, int) and (code >= 500 or code == 429)
+
+
+def _thinking_unsupported(exc: BaseException) -> bool:
+    return getattr(exc, "code", None) == 400 and "thinking" in str(exc).lower()
+
+
 def call_gemini(packet_json: str, api_key: str, model: str, timeout_s: int = TIMEOUT_SECONDS,
                 client_factory: Callable[[], Any] | None = None) -> str:
-    """Call Gemini through the official google-genai SDK. Raises on any error
-    or after ``timeout_s`` seconds."""
+    """Call Gemini through the official google-genai SDK. Each attempt has a
+    ``timeout_s`` limit. A transient server error (5xx or 429) that comes back
+    quickly is retried once; anything else raises at once so the caller falls back."""
+    import time
     from google.genai import types  # imported lazily so canned mode never needs the SDK at import time
 
     def default_factory():
@@ -542,28 +597,59 @@ def call_gemini(packet_json: str, api_key: str, model: str, timeout_s: int = TIM
         return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_s * 1000))
 
     factory = client_factory or default_factory
+    try:
+        allowed = json.loads(packet_json).get("allowed_next_actions") or []
+    except (ValueError, AttributeError):
+        allowed = []
+    use_thinking = True
 
     def _do() -> str:
         client = factory()
+        cfg = dict(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            temperature=0.2,
+        )
+        if allowed:
+            cfg["response_json_schema"] = response_schema(allowed)
+        if use_thinking:
+            # Low thinking keeps the reply well inside the 20-second limit; the
+            # 504s seen live were the server hitting that deadline.
+            cfg["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
         resp = client.models.generate_content(
             model=model,
             contents=packet_json,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
+            config=types.GenerateContentConfig(**cfg),
         )
         text = getattr(resp, "text", None)
         if not text:
             raise ValueError("Empty response from model")
         return text
 
-    pool = ThreadPoolExecutor(max_workers=1)
-    try:
-        return pool.submit(_do).result(timeout=timeout_s)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    last_exc: BaseException | None = None
+    attempt = 0
+    while attempt < MAX_ATTEMPTS:
+        attempt += 1
+        pool = ThreadPoolExecutor(max_workers=1)
+        started = time.monotonic()
+        try:
+            return pool.submit(_do).result(timeout=timeout_s)
+        except Exception as exc:
+            last_exc = exc
+            if use_thinking and _thinking_unsupported(exc):
+                use_thinking = False   # model rejects thinking_level: try again without it
+                attempt -= 1         # this retry does not use up the transient-error retry
+                continue
+            # Retry only a transient error that came back quickly (overload, 429).
+            # A 504 at the deadline means the model is too slow; retrying just
+            # doubles the wait.
+            quick = (time.monotonic() - started) < timeout_s / 2
+            if not _is_transient(exc) or not quick or attempt >= MAX_ATTEMPTS:
+                raise
+            time.sleep(RETRY_BACKOFF_SECONDS)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    raise last_exc if last_exc else RuntimeError("Gemini call failed")
 
 
 def _safe_error(exc: BaseException, api_key: str) -> str:
