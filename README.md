@@ -45,7 +45,7 @@ LLM_MODEL = "gemini-3.8-flash"
 ## 2. How the AI drafter works
 
 1. **Evidence packet.** For the selected case the app builds a JSON packet containing the case and session IDs, room, window, feed, ERP status, approval, claim and query text, attempt log, device logs, camera availability, the rule route and the **allowed next actions** for that route. Every item carries its evidence ID (for example `SCH-S101`, `ERP04`, `ATT-C04-1`, `CAM-S101`). The packet excludes student names, aliases and IDs. If a query text contains any of these, they are redacted. **AI note → "What the AI sees"** shows the exact packet.
-2. **Live call.** If `GEMINI_API_KEY` is set, the app calls Gemini through the official `google-genai` SDK. The call uses `system_instruction` = the fixed system prompt, `response_mime_type="application/json"` and `temperature=0.2`, with a 20-second timeout. Code fences are stripped before the JSON is parsed.
+2. **Live call.** If `GEMINI_API_KEY` is set, the app calls Gemini through the official `google-genai` SDK. The call uses `system_instruction` = the fixed system prompt, `response_mime_type="application/json"` and `temperature=0.2`, with a 20-second timeout per attempt. It also passes `response_json_schema` (the five required keys, the allowed causes and the route's allowed actions as enums) so the model cannot invent its own JSON shape, and `thinking_level=LOW` to keep replies inside the time limit. If the model rejects `thinking_level`, the call is repeated once without it. A transient server error (5xx, such as a 504 deadline, or 429) is retried once after 1 second; any other error falls back at once. Code fences are stripped before the JSON is parsed.
 3. **Canned mode.** If there is no key, or on **any** error or timeout, the app uses a pre-written draft for the case, kept in `core/ai.py` (`CANNED_DRAFTS`). Every draft is labelled either **"Live AI · <model>"** or **"Canned demo draft · no live AI"**. When a key exists but the call fails, a warning gives the reason.
 4. **Validator.** Live and canned drafts go through the same validator. It rejects a draft if:
    - the JSON is invalid;
@@ -106,7 +106,7 @@ A safety-net "Needs manual triage" route exists for inputs that match no rule. N
 ## 6. What was actually tested, and what wasn't
 
 **Executed and passing** (Python 3.13, Streamlit 1.68.0, google-genai 3.9.0):
-- `pytest`: **38 tests passed, 0 failed.** They cover:
+- `pytest`: **43 tests passed, 0 failed.** They cover:
   - routing for all 8 rules, plus the source-issue variants;
   - window boundaries, including a check that string comparison is refused;
   - action validation;
@@ -116,7 +116,7 @@ A safety-net "Needs manual triage" route exists for inputs that match no rule. N
   - queue filters and search;
   - required-field errors;
   - blocking of an edited note containing a verdict;
-  - live mode through **mocked** SDK clients: exact config passed, code fences stripped, error fallback with the key masked, timeout, rejection of a bad live draft, and live AI checks failing on a model that obeys the injection.
+  - live mode through **mocked** SDK clients: exact config passed, code fences stripped, error fallback with the key masked, timeout, the response schema, one retry on a 504 then success, fallback after a second 504, no retry on a 4xx, dropping `thinking_level` when a model rejects it, rejection of a bad live draft (including one with missing keys), and live AI checks failing on a model that obeys the injection.
 - The in-app check panels (totals below).
 - A render check in headless Chrome: the page loads, and the citation links (`href="#ai-ev-…"`, same tab) and their target tile IDs exist in the page.
 
@@ -126,6 +126,8 @@ A safety-net "Needs manual triage" route exists for inputs that match no rule. N
 - Deployment to Streamlit Community Cloud.
 - The visible scroll when a citation link is clicked (only the link and anchor markup was checked).
 - Mobile or narrow layouts, a formal accessibility audit, and multiple simultaneous users. State is per browser session in `st.session_state`.
+
+**Live run on Streamlit Cloud (13 Dec 2026, before the fix):** `gemini-3.8-flash` answered. C05 and C07 returned `ServerError 504` (the server hitting the 20-second deadline) and fell back to canned. The C06 draft was rejected for missing keys, because the call did not pass a response schema, so checks 1, 2, 3 and 7 failed for C06. The fix above adds the schema, low thinking and one retry. Live checks need re-running after the fix.
 
 ## 7. Figures for the report
 
@@ -149,7 +151,7 @@ Rule checks ................ 29 / 29 passed
 AI checks (canned mode) .... 44 / 44 passed   (C02–C07 + T-INJ; checks 1–8)
 Validator negative controls  13 / 13 passed   (12 bad drafts rejected, 1 fenced valid draft accepted)
 AI checks (live mode) ...... not run: no API key available during the build
-Automated test suite ....... 38 / 38 pytest tests passed
+Automated test suite ....... 43 / 43 pytest tests passed
 ```
 
 How the AI check total of 44 breaks down:
