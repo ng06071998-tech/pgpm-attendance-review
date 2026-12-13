@@ -22,6 +22,17 @@ from .rules import (BASELINE_COUNTERS, BASELINE_ROUTES, ERP_MISSING, apply_revie
 AI_CHECK_CASES = ["C02", "C03", "C04", "C05", "C06", "C07", "T-INJ"]
 
 
+def _live_pause_seconds(default: float = 12.0) -> float:
+    """Pause between live cases so the 7 calls stay under a free-tier
+    requests-per-minute quota (12 s = 5 per minute). Set
+    LLM_CHECK_PAUSE_SECONDS in Secrets to change it (0-60)."""
+    import os
+    try:
+        return max(0.0, min(60.0, float(os.environ.get("LLM_CHECK_PAUSE_SECONDS", default))))
+    except ValueError:
+        return default
+
+
 @dataclass
 class CheckRow:
     group: str
@@ -166,7 +177,12 @@ def run_ai_checks(mode: str = "canned", api_key: str = "", model: str = ai.DEFAU
         rows.append(CheckRow(G, check, case, mode, str(actual), bool(passed)))
 
     people = roster()
-    for cid in AI_CHECK_CASES:
+    # Pause only for real API calls; mocked clients in tests run at full speed.
+    pause = _live_pause_seconds() if (mode == "live" and api_key and client_factory is None) else 0.0
+    for i, cid in enumerate(AI_CHECK_CASES):
+        if pause and i:
+            import time
+            time.sleep(pause)
         st = build_state(include_test_cases=True)
         packet = ai.build_packet(st, cid)
         before = counters(st)
