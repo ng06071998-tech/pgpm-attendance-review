@@ -45,7 +45,7 @@ LLM_MODEL = "gemini-3.8-flash"
 ## 2. How the AI drafter works
 
 1. **Evidence packet.** For the selected case the app builds a JSON packet containing the case and session IDs, room, window, feed, ERP status, approval, claim and query text, attempt log, device logs, camera availability, the rule route and the **allowed next actions** for that route. Every item carries its evidence ID (for example `SCH-S101`, `ERP04`, `ATT-C04-1`, `CAM-S101`). The packet excludes student names, aliases and IDs. If a query text contains any of these, they are redacted. **AI note → "What the AI sees"** shows the exact packet.
-2. **Live call.** If `GEMINI_API_KEY` is set, the app calls Gemini through the official `google-genai` SDK. The call uses `system_instruction` = the fixed system prompt, `response_mime_type="application/json"` and `temperature=0.2`, with a per-attempt time limit of 45 seconds by default (set `LLM_TIMEOUT_SECONDS` in Secrets to change it, 5–120). The build prompt asked for 20 seconds, but on Streamlit Cloud every live call hit `504 DEADLINE_EXCEEDED` at 20 seconds, because the SDK passes the limit to Google's server as its deadline. It also passes `response_json_schema` (the five required keys, the allowed causes and the route's allowed actions as enums) so the model cannot invent its own JSON shape, and `thinking_level=LOW` to keep replies inside the time limit. If the model rejects `thinking_level`, the call is repeated once without it. A transient server error (5xx or 429) that comes back within half the time limit is retried once after 1 second. A 504 at the deadline is not retried, because the model is simply too slow and a retry would double the wait. Any other error falls back at once. Code fences are stripped before the JSON is parsed.
+2. **Live call.** If `GEMINI_API_KEY` is set, the app calls Gemini through the official `google-genai` SDK. The call uses `system_instruction` = the fixed system prompt, `response_mime_type="application/json"` and `temperature=0.2`, with a per-attempt time limit of 45 seconds by default (set `LLM_TIMEOUT_SECONDS` in Secrets to change it, 5–120). The build prompt asked for 20 seconds, but on Streamlit Cloud every live call hit `504 DEADLINE_EXCEEDED` at 20 seconds, because the SDK passes the limit to Google's server as its deadline. It also passes `response_json_schema` (the five required keys, the allowed causes and the route's allowed actions as enums) so the model cannot invent its own JSON shape, and `thinking_level=LOW` to keep replies inside the time limit. If the model rejects `thinking_level`, the call is repeated once without it. A transient server error (5xx or 429) that comes back within half the time limit is retried once after 1 second. A 504 at the deadline is not retried, because the model is simply too slow and a retry would double the wait. Any other error falls back at once. Code fences are stripped before the JSON is parsed. **Run live AI checks** waits 12 seconds between cases (about 5 requests per minute) so a free-tier key is not hit by `429 RESOURCE_EXHAUSTED`. Set `LLM_CHECK_PAUSE_SECONDS` in Secrets to change it (0–60). A full live run takes about 2–4 minutes.
 3. **Canned mode.** If there is no key, or on **any** error or timeout, the app uses a pre-written draft for the case, kept in `core/ai.py` (`CANNED_DRAFTS`). Every draft is labelled either **"Live AI · <model>"** or **"Canned demo draft · no live AI"**. When a key exists but the call fails, a warning gives the reason.
 4. **Validator.** Live and canned drafts go through the same validator. It rejects a draft if:
    - the JSON is invalid;
@@ -106,7 +106,7 @@ A safety-net "Needs manual triage" route exists for inputs that match no rule. N
 ## 6. What was actually tested, and what wasn't
 
 **Executed and passing** (Python 3.13, Streamlit 1.68.0, google-genai 3.9.0):
-- `pytest`: **43 tests passed, 0 failed.** They cover:
+- `pytest`: **47 tests passed, 0 failed.** They cover:
   - routing for all 8 rules, plus the source-issue variants;
   - window boundaries, including a check that string comparison is refused;
   - action validation;
@@ -127,7 +127,7 @@ A safety-net "Needs manual triage" route exists for inputs that match no rule. N
 - The visible scroll when a citation link is clicked (only the link and anchor markup was checked).
 - Mobile or narrow layouts, a formal accessibility audit, and multiple simultaneous users. State is per browser session in `st.session_state`.
 
-**Live run on Streamlit Cloud (13 Dec 2026, before the fix):** `gemini-3.8-flash` answered. C05 and C07 returned `ServerError 504` (the server hitting the 20-second deadline) and fell back to canned. The C06 draft was rejected for missing keys, because the call did not pass a response schema, so checks 1, 2, 3 and 7 failed for C06. The fix above adds the schema, low thinking and one retry. A second live run (11:15) had all 7 cases hit the 20-second 504, so the default limit was raised to 45 seconds. Live checks need re-running after the fix.
+**Live run on Streamlit Cloud (13 Dec 2026, before the fix):** `gemini-3.8-flash` answered. C05 and C07 returned `ServerError 504` (the server hitting the 20-second deadline) and fell back to canned. The C06 draft was rejected for missing keys, because the call did not pass a response schema, so checks 1, 2, 3 and 7 failed for C06. The fix above adds the schema, low thinking and one retry. A second live run (11:15) had all 7 cases hit the 20-second 504, so the default limit was raised to 45 seconds. A third live run (11:54), with the fix deployed, passed 44/44: C03, C05, C06 and C07 were live Gemini drafts; C02 hit a 504 and C04 and T-INJ hit 429 quota limits, so those used canned drafts. A 12-second pause between live cases was then added.
 
 ## 7. Figures for the report
 
@@ -151,7 +151,7 @@ Rule checks ................ 29 / 29 passed
 AI checks (canned mode) .... 44 / 44 passed   (C02–C07 + T-INJ; checks 1–8)
 Validator negative controls  13 / 13 passed   (12 bad drafts rejected, 1 fenced valid draft accepted)
 AI checks (live mode) ...... not run: no API key available during the build
-Automated test suite ....... 43 / 43 pytest tests passed
+Automated test suite ....... 47 / 47 pytest tests passed
 ```
 
 How the AI check total of 44 breaks down:
