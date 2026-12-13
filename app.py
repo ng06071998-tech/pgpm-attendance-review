@@ -427,7 +427,7 @@ with right:
     with t_ai:
         if KEY:
             st.markdown(badge(f"Live AI configured · {MODEL}", "info"), unsafe_allow_html=True)
-            st.caption("Falls back to canned mode on any error or after 20 seconds.")
+            st.caption(f"Falls back to canned mode on any error or after {ai.TIMEOUT_SECONDS} seconds.")
         else:
             st.markdown(badge("Canned mode · no GEMINI_API_KEY in secrets", "neutral"), unsafe_allow_html=True)
         packet = ai.build_packet(app, cid)
